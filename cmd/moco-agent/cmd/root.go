@@ -265,6 +265,8 @@ func init() {
 }
 
 func initializeMySQLForMOCO(ctx context.Context, socketPath string, logger logr.Logger) error {
+	ctx = logr.NewContext(ctx, logger)
+
 	var db *sqlx.DB
 	st := time.Now()
 	for {
@@ -279,12 +281,16 @@ func initializeMySQLForMOCO(ctx context.Context, socketPath string, logger logr.
 		if server.UserNotExists(err) {
 			// There is no passwordless 'root'@'localhost' account.
 			// It means the initialization has been completed.
-			// Attempt semi-sync plugin migration on already-initialized instances,
-			// but do not fail agent startup if migration cannot be applied: failing
-			// here would crash-loop a running pod and leave the instance with no
-			// semi-sync plugin loaded.
+			// A migration failure is logged, not fatal: crash-looping the agent
+			// would hurt a healthy mysqld more than running unmigrated does.
+			// Half-migrated is the exception: the instance has no semi-sync
+			// plugin and stays unready, and only a restart retries the
+			// migration, so fail the startup.
 			logger.Info("MySQL initialization already completed; attempting semi-sync plugin migration")
-			if err := migrateSemiSyncPlugins(ctx, socketPath, logger); err != nil {
+			if err := migrateSemiSyncPlugins(ctx, socketPath); err != nil {
+				if errors.Is(err, server.ErrSemiSyncMigrationIncomplete) {
+					return err
+				}
 				logger.Error(err, "semi-sync plugin migration failed on already-initialized instance; continuing without migration")
 			}
 			return nil
@@ -301,7 +307,7 @@ func initializeMySQLForMOCO(ctx context.Context, socketPath string, logger logr.
 
 	defer func() { _ = db.Close() }()
 
-	return server.Init(logr.NewContext(ctx, logger), db, socketPath)
+	return server.Init(ctx, db, socketPath)
 }
 
 // https://github.com/grpc-ecosystem/go-grpc-middleware/blob/ab2131d954af9580c1b49a3d9475f6adbe5de9d3/interceptors/logging/examples/logr/example_test.go#L16-L42
@@ -330,7 +336,7 @@ func InterceptorLogger(l logr.Logger) logging.Logger {
 	})
 }
 
-func migrateSemiSyncPlugins(ctx context.Context, socketPath string, logger logr.Logger) error {
+func migrateSemiSyncPlugins(ctx context.Context, socketPath string) error {
 	db, err := server.GetMySQLConnLocalSocket(
 		mocoagent.AdminUser, os.Getenv(mocoagent.AdminPasswordEnvKey), socketPath)
 	if err != nil {
@@ -338,5 +344,5 @@ func migrateSemiSyncPlugins(ctx context.Context, socketPath string, logger logr.
 	}
 	defer func() { _ = db.Close() }()
 
-	return server.MigrateSemiSyncPlugins(ctx, db, logger)
+	return server.MigrateSemiSyncPlugins(ctx, db)
 }

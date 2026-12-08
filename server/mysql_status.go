@@ -100,38 +100,27 @@ type MySQLReplicaStatus struct {
 }
 
 func (a *Agent) GetMySQLGlobalVariable(ctx context.Context) (*MySQLGlobalVariablesStatus, error) {
-	varName, err := a.detectWaitForReplicaCountVar(ctx)
-	if err != nil {
-		return nil, err
-	}
-	status := &MySQLGlobalVariablesStatus{}
-	query := fmt.Sprintf("SELECT @@read_only, @@super_read_only, @@%s AS wait_for_replica_count, @@clone_valid_donor_list", varName)
-	err = a.db.GetContext(ctx, status, query)
-	if err != nil {
-		return nil, fmt.Errorf("failed to get global variable: %w", err)
-	}
-	return status, nil
-}
-
-// detectWaitForReplicaCountVar returns the wait-for-replica-count variable name of the installed semi-sync plugin.
-// It is not cached because InitExternal after a clone can replace the plugin while the agent is running.
-func (a *Agent) detectWaitForReplicaCountVar(ctx context.Context) (string, error) {
+	// One statement, so that choosing between the new and legacy variable
+	// cannot race with a plugin replacement. -1 means neither exists (the
+	// real value is always >= 1).
 	const newVar = "rpl_semi_sync_source_wait_for_replica_count"
 	const oldVar = "rpl_semi_sync_master_wait_for_slave_count"
 
-	var name string
-	err := a.db.GetContext(ctx, &name,
-		`SELECT VARIABLE_NAME FROM performance_schema.global_variables
-		 WHERE VARIABLE_NAME IN (?, ?)
-		 ORDER BY FIELD(VARIABLE_NAME, ?, ?) LIMIT 1`,
+	status := &MySQLGlobalVariablesStatus{}
+	err := a.db.GetContext(ctx, status,
+		`SELECT @@read_only, @@super_read_only, @@clone_valid_donor_list,
+		 COALESCE((SELECT CAST(VARIABLE_VALUE AS SIGNED)
+		             FROM performance_schema.global_variables
+		            WHERE VARIABLE_NAME IN (?, ?)
+		            ORDER BY FIELD(VARIABLE_NAME, ?, ?) LIMIT 1), -1) AS wait_for_replica_count`,
 		newVar, oldVar, newVar, oldVar)
 	if err != nil {
-		if errors.Is(err, sql.ErrNoRows) {
-			return "", fmt.Errorf("no semi-sync variable found: neither %s nor %s exists", newVar, oldVar)
-		}
-		return "", fmt.Errorf("failed to check semi-sync variable: %w", err)
+		return nil, fmt.Errorf("failed to get global variable: %w", err)
 	}
-	return name, nil
+	if status.RplSemiSyncWaitForReplicaCount < 0 {
+		return nil, fmt.Errorf("no semi-sync variable found: neither %s nor %s exists", newVar, oldVar)
+	}
+	return status, nil
 }
 
 func (a *Agent) GetMySQLCloneStateStatus(ctx context.Context) (*MySQLCloneStateStatus, error) {
