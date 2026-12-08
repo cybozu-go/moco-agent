@@ -1,9 +1,11 @@
 package server
 
 import (
+	"context"
 	"path/filepath"
 
 	mocoagent "github.com/cybozu-go/moco-agent"
+	"github.com/jmoiron/sqlx"
 	. "github.com/onsi/ginkgo/v2"
 	. "github.com/onsi/gomega"
 )
@@ -69,5 +71,43 @@ var _ = Describe("initialize", func() {
 		By("connecting with dropped root user")
 		_, err = GetMySQLConnLocalSocket("root", "", sockFile)
 		Expect(err).To(HaveOccurred())
+	})
+})
+
+var _ = Describe("InitExternal", func() {
+	Context("on an instance carrying the legacy semi-sync plugins", Ordered, func() {
+		var db *sqlx.DB
+		var ctx context.Context
+
+		BeforeAll(func() {
+			db, ctx = startPluginTestMySQLD(replicaHost, replicaPort, replicaServerID)
+
+			By("downgrading to the legacy plugins to simulate a clone from a legacy donor")
+			Expect(execAll(ctx, db,
+				`SET sql_log_bin=OFF`,
+				`SET GLOBAL super_read_only=OFF`,
+				`SET GLOBAL replication_optimize_for_static_plugin_config=OFF`,
+				`UNINSTALL PLUGIN rpl_semi_sync_replica`,
+				`UNINSTALL PLUGIN rpl_semi_sync_source`,
+				`INSTALL PLUGIN rpl_semi_sync_master SONAME 'semisync_master.so'`,
+				`INSTALL PLUGIN rpl_semi_sync_slave SONAME 'semisync_slave.so'`,
+				`SET GLOBAL replication_optimize_for_static_plugin_config=ON`,
+				`SET GLOBAL super_read_only=ON`,
+				`SET sql_log_bin=ON`,
+			)).To(Succeed())
+		})
+
+		It("should replace the legacy plugins and complete the initialization", func() {
+			Expect(InitExternal(ctx, db)).To(Succeed())
+
+			By("verifying the new plugins are ACTIVE and the legacy ones are gone")
+			Expect(pluginStatus(ctx, db, "rpl_semi_sync_source")).To(Equal(pluginStatusActive))
+			Expect(pluginStatus(ctx, db, "rpl_semi_sync_replica")).To(Equal(pluginStatusActive))
+			Expect(pluginStatus(ctx, db, "rpl_semi_sync_master")).To(BeEmpty())
+			Expect(pluginStatus(ctx, db, "rpl_semi_sync_slave")).To(BeEmpty())
+
+			By("verifying super_read_only was turned back ON by the initialization")
+			Expect(globalBool(ctx, db, "super_read_only")).To(BeTrue())
+		})
 	})
 })
