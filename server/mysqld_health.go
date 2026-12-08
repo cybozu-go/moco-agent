@@ -86,8 +86,13 @@ func (a *Agent) MySQLDReady(w http.ResponseWriter, r *http.Request) {
 	var lag time.Duration
 	// "0000-00-00 00:00:00.000000", the zero value of transaction timestamps (type TIMESTAMP(6) column),
 	// is converted to "0001-01-01 00:00:00 +0000", the zero value of time.Time.
-	// So, this IsZero() works as expected.
-	if !queued.IsZero() {
+	// So, these IsZero() calls work as expected.
+	//
+	// Until a worker has applied a transaction since mysqld started, applied is zero.
+	// queued.Sub(applied) would then not fit in a time.Duration and return its maximum (about 292 years),
+	// so the delay is unknown and the metric is not exported.
+	notAppliedYet := !queued.IsZero() && applied.IsZero()
+	if !queued.IsZero() && !applied.IsZero() {
 		lag = queued.Sub(applied)
 		a.configureReplicationMetrics(true)
 		metrics.ReplicationDelay.Set(lag.Seconds())
@@ -105,6 +110,12 @@ func (a *Agent) MySQLDReady(w http.ResponseWriter, r *http.Request) {
 		a.logger.Info("the instance does not seem to receive transactions yet", "uptime", uptime)
 		msg := fmt.Sprintf("the instance does not seem to receive transactions yet: uptime=%v", uptime)
 		http.Error(w, msg, http.StatusServiceUnavailable)
+		return
+	}
+
+	if notAppliedYet {
+		a.logger.Info("the instance has not applied any transactions yet")
+		http.Error(w, "the instance has not applied any transactions yet", http.StatusServiceUnavailable)
 		return
 	}
 
