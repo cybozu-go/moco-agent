@@ -120,29 +120,10 @@ func (a *Agent) GetMySQLCloneStateStatus(ctx context.Context) (*MySQLCloneStateS
 	return status, nil
 }
 
-func (a *Agent) IsMySQL84(ctx context.Context) (bool, error) {
-	var version string
-	err := a.db.GetContext(ctx, &version, `SELECT SUBSTRING_INDEX(VERSION(), '.', 2)`)
-	if err != nil {
-		return false, fmt.Errorf("failed to get version: %w", err)
-	}
-	return version == "8.4", nil
-}
-
 func (a *Agent) GetMySQLPrimaryStatus(ctx context.Context) (*MySQLPrimaryStatus, error) {
 	status := &MySQLPrimaryStatus{}
-	isMySQL84, err := a.IsMySQL84(ctx)
-	if err != nil {
-		return nil, err
-	}
-	if isMySQL84 {
-		if err := a.db.GetContext(ctx, status, `SHOW BINARY LOG STATUS`); err != nil {
-			return nil, fmt.Errorf("failed to show binary log status: %w", err)
-		}
-	} else {
-		if err := a.db.GetContext(ctx, status, `SHOW MASTER STATUS`); err != nil {
-			return nil, fmt.Errorf("failed to show master status: %w", err)
-		}
+	if err := a.db.GetContext(ctx, status, `SHOW BINARY LOG STATUS`); err != nil {
+		return nil, fmt.Errorf("failed to show binary log status: %w", err)
 	}
 	return status, nil
 }
