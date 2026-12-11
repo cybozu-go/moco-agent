@@ -5,6 +5,12 @@ This project adheres to [Semantic Versioning](http://semver.org/).
 
 ## [Unreleased]
 
+### ⚠️ Breaking Changes
+
+- Remove support for MySQL 8.0 [#127](https://github.com/cybozu-go/moco-agent/pull/127)
+    - moco-agent now uses SQL statements that MySQL 8.0 does not accept, so it no longer works with MySQL 8.0.
+    - moco-agent now supports the MySQL 8.4 series only. CI tests a subset of the patch versions supported by MOCO.
+
 ## [0.17.0] - 2026-10-26
 
 ### Changed
