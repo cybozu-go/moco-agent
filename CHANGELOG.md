@@ -6,15 +6,14 @@ This project adheres to [Semantic Versioning](http://semver.org/).
 ## [Unreleased]
 
 ### Changed
-- Replace deprecated semi-sync plugins (`rpl_semi_sync_master`/`rpl_semi_sync_slave`) with the new names (`rpl_semi_sync_source`/`rpl_semi_sync_replica`). Already-initialized instances are migrated automatically on agent startup. Migration failures on already-initialized instances are logged and do not abort agent startup, to avoid crash-looping a running pod. The exception is an instance left with no semi-sync plugin (a failure between UNINSTALL and INSTALL): that aborts startup so that the restarted pod retries the migration.
-- A `moco` release that handles both semi-sync plugin name sets must be deployed **before** this version; older moco-controllers reference the legacy variable names and cannot reconcile migrated instances. After an instance is migrated, downgrading moco-agent or moco below those versions is not supported (the migration is one-way).
+- Replace the deprecated semi-sync plugins (`rpl_semi_sync_master`/`slave`) with `rpl_semi_sync_source`/`replica` [#117](https://github.com/cybozu-go/moco-agent/pull/117). New instances are initialized with the new plugins. Already-initialized instances are migrated on startup when `--migrate-semi-sync-plugins` is set; the flag is temporary and a future release always migrates. A `moco` release that handles both name sets must be deployed first, and the migration is one-way.
 
 ### ⚠️ Breaking Changes
 
 - Remove support for MySQL 8.0 [#127](https://github.com/cybozu-go/moco-agent/pull/127)
     - moco-agent now uses SQL statements that MySQL 8.0 does not accept, so it no longer works with MySQL 8.0.
     - moco-agent now supports the MySQL 8.4 series only. CI tests a subset of the patch versions supported by MOCO.
-- `server.MySQLGlobalVariablesStatus`: the field `RplSemiSyncMasterWaitForSlaveCount` (db tag `@@rpl_semi_sync_master_wait_for_slave_count`) has been renamed to `RplSemiSyncWaitForReplicaCount` (db tag `wait_for_replica_count`). The agent now detects whether the new (`rpl_semi_sync_source_wait_for_replica_count`) or legacy (`rpl_semi_sync_master_wait_for_slave_count`) variable is available at runtime. Downstream consumers (e.g. `moco`) must update references.
+- `server.MySQLGlobalVariablesStatus`: the field `RplSemiSyncMasterWaitForSlaveCount` has been renamed to `RplSemiSyncWaitForReplicaCount`, and the agent reads whichever wait-count variable (new or legacy) exists at runtime [#117](https://github.com/cybozu-go/moco-agent/pull/117). Downstream consumers (e.g. `moco`) must update references.
 
 ## [0.17.0] - 2026-10-26
 

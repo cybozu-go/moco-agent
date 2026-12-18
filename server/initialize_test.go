@@ -75,26 +75,15 @@ var _ = Describe("initialize", func() {
 })
 
 var _ = Describe("InitExternal", func() {
-	Context("on an instance carrying the legacy semi-sync plugins", Ordered, func() {
+	Context("on an instance carrying the legacy semi-sync plugins", func() {
 		var db *sqlx.DB
 		var ctx context.Context
 
-		BeforeAll(func() {
+		BeforeEach(func() {
 			db, ctx = startPluginTestMySQLD(replicaHost, replicaPort, replicaServerID)
 
 			By("downgrading to the legacy plugins to simulate a clone from a legacy donor")
-			Expect(execAll(ctx, db,
-				`SET sql_log_bin=OFF`,
-				`SET GLOBAL super_read_only=OFF`,
-				`SET GLOBAL replication_optimize_for_static_plugin_config=OFF`,
-				`UNINSTALL PLUGIN rpl_semi_sync_replica`,
-				`UNINSTALL PLUGIN rpl_semi_sync_source`,
-				`INSTALL PLUGIN rpl_semi_sync_master SONAME 'semisync_master.so'`,
-				`INSTALL PLUGIN rpl_semi_sync_slave SONAME 'semisync_slave.so'`,
-				`SET GLOBAL replication_optimize_for_static_plugin_config=ON`,
-				`SET GLOBAL super_read_only=ON`,
-				`SET sql_log_bin=ON`,
-			)).To(Succeed())
+			resetSemiSyncPlugins(ctx, db, true)
 		})
 
 		It("should replace the legacy plugins and complete the initialization", func() {

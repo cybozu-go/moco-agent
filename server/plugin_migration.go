@@ -12,9 +12,9 @@ import (
 // MySQL 8.0.26 renamed the semi-sync plugins (rpl_semi_sync_master/slave ->
 // rpl_semi_sync_source/replica). This file migrates instances still running
 // the legacy plugins, and can be deleted — together with the
-// migrateSemiSyncPlugins call in cmd/moco-agent and the
-// MigrateSemiSyncPlugins call in InitExternal — once no managed cluster
-// uses them.
+// migrateSemiSyncPlugins call and the --migrate-semi-sync-plugins flag in
+// cmd/moco-agent and the MigrateSemiSyncPlugins call in InitExternal — once
+// no managed cluster uses them.
 
 // legacySemiSyncPlugins maps a semi-sync plugin to the deprecated counterpart
 // that must be uninstalled before it is installed.
@@ -29,8 +29,9 @@ var legacySemiSyncPlugins = map[string]string{
 var errSemiSyncInUse = errors.New("legacy semi-sync plugin is in use (enabled)")
 
 // ErrSemiSyncMigrationIncomplete reports that a legacy plugin was uninstalled
-// but its replacement is not ACTIVE. The instance has no semi-sync plugin and
-// stays unready, so the caller should fail hard to get restarted and retry.
+// but its replacement is not ACTIVE (or that could not be verified). The
+// instance may have no semi-sync plugin and stay unready, so the caller
+// should fail hard to get restarted and retry.
 var ErrSemiSyncMigrationIncomplete = errors.New("semi-sync plugin migration incomplete")
 
 const msgMigrationDeferred = "skipping semi-sync plugin migration because semi-sync is enabled; it will be retried at the next agent startup while semi-sync is disabled"
@@ -178,7 +179,9 @@ func uninstallLegacySemiSyncPlugin(ctx context.Context, db sqlExecer, name strin
 		}
 		status, err := getPluginStatus(ctx, db, name)
 		if err != nil {
-			return err
+			// The UNINSTALL already succeeded, so the pair is left with no
+			// semi-sync plugin until a retry.
+			return fmt.Errorf("%w: failed to verify uninstall of %s: %w", ErrSemiSyncMigrationIncomplete, name, err)
 		}
 		if status != "" {
 			return fmt.Errorf("legacy plugin %s is still loaded after UNINSTALL (status=%s)", name, status)

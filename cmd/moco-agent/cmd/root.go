@@ -57,6 +57,7 @@ var config struct {
 	grpcCertDir             string
 	transactionQueueingWait time.Duration
 	mysqldLocalHost         bool
+	migrateSemiSyncPlugins  bool
 }
 
 type mysqlLogger struct{}
@@ -262,6 +263,7 @@ func init() {
 	fs.StringVar(&config.grpcCertDir, "grpc-cert-dir", "/grpc-cert", "gRPC certificate directory")
 	fs.DurationVar(&config.transactionQueueingWait, "transaction-queueing-wait", time.Minute, "The maximum amount of time for waiting transaction queueing on replica")
 	fs.BoolVar(&config.mysqldLocalHost, "mysqld-localhost", false, "If true, access mysqld on localhost instead of pod name")
+	fs.BoolVar(&config.migrateSemiSyncPlugins, "migrate-semi-sync-plugins", false, "If true, replace the deprecated semi-sync plugins (rpl_semi_sync_master/slave) with rpl_semi_sync_source/replica at startup. Temporary flag for staging the migration; it will run unconditionally in a future release")
 }
 
 func initializeMySQLForMOCO(ctx context.Context, socketPath string, logger logr.Logger) error {
@@ -286,12 +288,14 @@ func initializeMySQLForMOCO(ctx context.Context, socketPath string, logger logr.
 			// Half-migrated is the exception: the instance has no semi-sync
 			// plugin and stays unready, and only a restart retries the
 			// migration, so fail the startup.
-			logger.Info("MySQL initialization already completed; attempting semi-sync plugin migration")
-			if err := migrateSemiSyncPlugins(ctx, socketPath); err != nil {
-				if errors.Is(err, server.ErrSemiSyncMigrationIncomplete) {
-					return err
+			logger.Info("MySQL initialization already completed")
+			if config.migrateSemiSyncPlugins {
+				if err := migrateSemiSyncPlugins(ctx, socketPath); err != nil {
+					if errors.Is(err, server.ErrSemiSyncMigrationIncomplete) {
+						return err
+					}
+					logger.Error(err, "semi-sync plugin migration failed on already-initialized instance; continuing without migration")
 				}
-				logger.Error(err, "semi-sync plugin migration failed on already-initialized instance; continuing without migration")
 			}
 			return nil
 		}

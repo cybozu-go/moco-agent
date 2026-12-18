@@ -21,11 +21,15 @@ import (
 // plugin is not registered. installErr, when set, makes INSTALL PLUGIN fail.
 // uninstallKeepsLoaded, when set, makes UNINSTALL PLUGIN leave the plugin
 // DELETED but loaded, as mysqld does while the plugin is referenced.
+// statusErrAfterUninstall, when set, fails the status query of a plugin that
+// has been uninstalled, simulating a query failure right after UNINSTALL.
 type fakeSQLExecer struct {
-	pluginStatus         map[string]string
-	enabledCount         int
-	installErr           error
-	uninstallKeepsLoaded bool
+	pluginStatus            map[string]string
+	enabledCount            int
+	installErr              error
+	uninstallKeepsLoaded    bool
+	statusErrAfterUninstall error
+	uninstalled             map[string]bool
 }
 
 func (f *fakeSQLExecer) ExecContext(_ context.Context, query string, _ ...any) (sql.Result, error) {
@@ -43,6 +47,10 @@ func (f *fakeSQLExecer) ExecContext(_ context.Context, query string, _ ...any) (
 		} else {
 			delete(f.pluginStatus, name)
 		}
+		if f.uninstalled == nil {
+			f.uninstalled = map[string]bool{}
+		}
+		f.uninstalled[name] = true
 		return nil, nil
 	case strings.HasPrefix(query, "SET GLOBAL"):
 		return nil, nil
@@ -53,7 +61,11 @@ func (f *fakeSQLExecer) ExecContext(_ context.Context, query string, _ ...any) (
 func (f *fakeSQLExecer) GetContext(_ context.Context, dest any, query string, args ...any) error {
 	switch {
 	case strings.Contains(query, "information_schema.plugins"):
-		status, ok := f.pluginStatus[args[0].(string)]
+		name := args[0].(string)
+		if f.statusErrAfterUninstall != nil && f.uninstalled[name] {
+			return f.statusErrAfterUninstall
+		}
+		status, ok := f.pluginStatus[name]
 		if !ok {
 			return sql.ErrNoRows
 		}
@@ -88,6 +100,27 @@ var _ = Describe("replaceLegacySemiSyncPlugins", func() {
 
 			By("verifying the remaining pair was left untouched")
 			Expect(f.pluginStatus).To(HaveKeyWithValue("rpl_semi_sync_slave", pluginStatusActive))
+		})
+	})
+
+	Context("when the status query fails right after a successful UNINSTALL", func() {
+		It("should report an incomplete migration without installing the replacement", func() {
+			f := &fakeSQLExecer{
+				pluginStatus: map[string]string{
+					"rpl_semi_sync_master": pluginStatusActive,
+					"rpl_semi_sync_slave":  pluginStatusActive,
+				},
+				statusErrAfterUninstall: errors.New("injected status query failure"),
+			}
+
+			err := replaceLegacySemiSyncPlugins(context.Background(), f)
+			Expect(err).To(MatchError(ErrSemiSyncMigrationIncomplete))
+
+			By("verifying the legacy plugin of the failing pair was uninstalled")
+			Expect(f.pluginStatus).NotTo(HaveKey("rpl_semi_sync_master"))
+
+			By("verifying the replacement was not installed")
+			Expect(f.pluginStatus).NotTo(HaveKey("rpl_semi_sync_source"))
 		})
 	})
 
@@ -146,11 +179,11 @@ var _ = Describe("ensureMOCOPlugins", func() {
 })
 
 var _ = Describe("MigrateSemiSyncPlugins", func() {
-	Context("on an instance with only the new plugins", Ordered, func() {
+	Context("on an instance with only the new plugins", func() {
 		var db *sqlx.DB
 		var ctx context.Context
 
-		BeforeAll(func() {
+		BeforeEach(func() {
 			db, ctx = startPluginTestMySQLD(replicaHost, replicaPort, replicaServerID)
 			Expect(globalBool(ctx, db, "super_read_only")).To(BeTrue())
 		})
@@ -163,11 +196,11 @@ var _ = Describe("MigrateSemiSyncPlugins", func() {
 		})
 	})
 
-	Context("after a migration interrupted between UNINSTALL and INSTALL", Ordered, func() {
+	Context("after a migration interrupted between UNINSTALL and INSTALL", func() {
 		var db *sqlx.DB
 		var ctx context.Context
 
-		BeforeAll(func() {
+		BeforeEach(func() {
 			db, ctx = startPluginTestMySQLD(replicaHost, replicaPort, replicaServerID)
 
 			By("removing the new replica plugin with no legacy plugin left")
@@ -188,11 +221,11 @@ var _ = Describe("MigrateSemiSyncPlugins", func() {
 		})
 	})
 
-	Context("when a new plugin is registered but not ACTIVE", Ordered, func() {
+	Context("when a new plugin is registered but not ACTIVE", func() {
 		var db *sqlx.DB
 		var ctx context.Context
 
-		BeforeAll(func() {
+		BeforeEach(func() {
 			db, ctx = startPluginTestMySQLD(replicaHost, replicaPort, replicaServerID)
 
 			By("leaving the replica plugin DELETED by uninstalling it while replication_optimize_for_static_plugin_config is ON")
@@ -217,57 +250,43 @@ var _ = Describe("MigrateSemiSyncPlugins", func() {
 		})
 	})
 
+	// Ordered only shares the mysqld through BeforeAll; every spec rebuilds
+	// its own plugin state in BeforeEach and does not depend on spec order.
 	Context("on an instance running the legacy plugins", Ordered, func() {
 		var db *sqlx.DB
 		var ctx context.Context
 
 		BeforeAll(func() {
 			db, ctx = startPluginTestMySQLD(replicaHost, replicaPort, replicaServerID)
+		})
 
+		BeforeEach(func() {
 			By("downgrading to legacy semi-sync plugins to simulate an instance initialized before the rename")
-			// Init() has already installed the new plugins; remove them and install
-			// the legacy ones in their place. sql_log_bin/super_read_only are
-			// toggled in the same shape MigrateSemiSyncPlugins would handle.
-			Expect(execAll(ctx, db,
-				`SET sql_log_bin=OFF`,
-				`SET GLOBAL super_read_only=OFF`,
-				`SET GLOBAL replication_optimize_for_static_plugin_config=OFF`,
-				`UNINSTALL PLUGIN rpl_semi_sync_replica`,
-				`UNINSTALL PLUGIN rpl_semi_sync_source`,
-				`INSTALL PLUGIN rpl_semi_sync_master SONAME 'semisync_master.so'`,
-				`INSTALL PLUGIN rpl_semi_sync_slave SONAME 'semisync_slave.so'`,
-				`SET GLOBAL replication_optimize_for_static_plugin_config=ON`,
-				`SET GLOBAL super_read_only=ON`,
-				`SET sql_log_bin=ON`,
-			)).To(Succeed())
+			resetSemiSyncPlugins(ctx, db, true)
 		})
 
 		It("should skip the migration while source-side semi-sync is enabled", func() {
 			setGlobal(ctx, db, `rpl_semi_sync_master_enabled=ON`)
 			Expect(MigrateSemiSyncPlugins(ctx, db)).To(Succeed())
 			Expect(pluginStatus(ctx, db, "rpl_semi_sync_master")).To(Equal(pluginStatusActive))
-			setGlobal(ctx, db, `rpl_semi_sync_master_enabled=OFF`)
 		})
 
 		It("should skip the migration while replica-side semi-sync is enabled", func() {
 			setGlobal(ctx, db, `rpl_semi_sync_slave_enabled=ON`)
 			Expect(MigrateSemiSyncPlugins(ctx, db)).To(Succeed())
 			Expect(pluginStatus(ctx, db, "rpl_semi_sync_slave")).To(Equal(pluginStatusActive))
-			setGlobal(ctx, db, `rpl_semi_sync_slave_enabled=OFF`)
 		})
 
 		It("should defer the uninstall when semi-sync gets enabled after the caller's check", func() {
 			setGlobal(ctx, db, `rpl_semi_sync_master_enabled=ON`)
 			Expect(replaceLegacySemiSyncPlugins(ctx, db)).To(MatchError(errSemiSyncInUse))
 			Expect(pluginStatus(ctx, db, "rpl_semi_sync_master")).To(Equal(pluginStatusActive))
-			setGlobal(ctx, db, `rpl_semi_sync_master_enabled=OFF`)
 		})
 
 		It("should get refused by mysqld when installing a new plugin alongside the loaded legacy one", func() {
 			setGlobal(ctx, db, `super_read_only=OFF`)
 			_, err := db.ExecContext(ctx, `INSTALL PLUGIN rpl_semi_sync_source SONAME 'semisync_source.so'`)
 			Expect(err).To(MatchError(ContainSubstring("rpl_semi_sync_master")))
-			setGlobal(ctx, db, `super_read_only=ON`)
 		})
 
 		It("should replace the legacy plugins with the new ones", func() {
@@ -286,14 +305,16 @@ var _ = Describe("MigrateSemiSyncPlugins", func() {
 
 			By("verifying replication_optimize_for_static_plugin_config was restored to ON")
 			Expect(globalBool(ctx, db, "replication_optimize_for_static_plugin_config")).To(BeTrue())
-		})
 
-		It("should be a no-op when run again", func() {
+			By("verifying a second run is a no-op")
 			Expect(MigrateSemiSyncPlugins(ctx, db)).To(Succeed())
 		})
 	})
 })
 
+// Ordered only shares the mysqld and the agent through BeforeAll; every spec
+// rebuilds its own plugin state in BeforeEach and does not depend on spec
+// order.
 var _ = Describe("GetMySQLGlobalVariable", Ordered, func() {
 	var agent *Agent
 	var db *sqlx.DB
@@ -317,51 +338,109 @@ var _ = Describe("GetMySQLGlobalVariable", Ordered, func() {
 		DeferCleanup(func() { agent.CloseDB() })
 	})
 
-	It("should read the wait count from the source/replica plugins", func() {
-		setGlobal(ctx, db, `rpl_semi_sync_source_wait_for_replica_count=3`)
-		gv, err := agent.GetMySQLGlobalVariable(ctx)
-		Expect(err).NotTo(HaveOccurred())
-		Expect(gv.RplSemiSyncWaitForReplicaCount).To(Equal(3))
+	Context("with the source/replica plugins", func() {
+		BeforeEach(func() {
+			resetSemiSyncPlugins(ctx, db, false)
+			setGlobal(ctx, db, `rpl_semi_sync_source_wait_for_replica_count=3`)
+		})
+
+		It("should read the wait count", func() {
+			gv, err := agent.GetMySQLGlobalVariable(ctx)
+			Expect(err).NotTo(HaveOccurred())
+			Expect(gv.RplSemiSyncWaitForReplicaCount).To(Equal(3))
+		})
 	})
 
-	It("should read the wait count from the legacy master/slave plugins", func() {
-		By("downgrading to the legacy plugins")
-		Expect(execAll(ctx, db,
-			`SET sql_log_bin=OFF`,
-			`SET GLOBAL super_read_only=OFF`,
-			`SET GLOBAL replication_optimize_for_static_plugin_config=OFF`,
-			`UNINSTALL PLUGIN rpl_semi_sync_replica`,
-			`UNINSTALL PLUGIN rpl_semi_sync_source`,
-			`INSTALL PLUGIN rpl_semi_sync_master SONAME 'semisync_master.so'`,
-			`INSTALL PLUGIN rpl_semi_sync_slave SONAME 'semisync_slave.so'`,
-			`SET GLOBAL replication_optimize_for_static_plugin_config=ON`,
-			`SET GLOBAL rpl_semi_sync_master_wait_for_slave_count=2`,
-			`SET GLOBAL super_read_only=ON`,
-			`SET sql_log_bin=ON`,
-		)).To(Succeed())
+	Context("with the legacy master/slave plugins", func() {
+		BeforeEach(func() {
+			resetSemiSyncPlugins(ctx, db, true)
+			setGlobal(ctx, db, `rpl_semi_sync_master_wait_for_slave_count=2`)
+		})
 
-		gv, err := agent.GetMySQLGlobalVariable(ctx)
-		Expect(err).NotTo(HaveOccurred())
-		Expect(gv.RplSemiSyncWaitForReplicaCount).To(Equal(2))
+		It("should read the wait count", func() {
+			gv, err := agent.GetMySQLGlobalVariable(ctx)
+			Expect(err).NotTo(HaveOccurred())
+			Expect(gv.RplSemiSyncWaitForReplicaCount).To(Equal(2))
+		})
 	})
 
-	It("should follow the migration back to the source/replica plugins", func() {
-		Expect(MigrateSemiSyncPlugins(ctx, db)).To(Succeed())
+	Context("across the migration", func() {
+		BeforeEach(func() {
+			resetSemiSyncPlugins(ctx, db, true)
+		})
 
-		gv, err := agent.GetMySQLGlobalVariable(ctx)
-		Expect(err).NotTo(HaveOccurred())
-		Expect(gv.RplSemiSyncWaitForReplicaCount).To(Equal(1), "the new plugin starts with its default settings")
+		It("should follow the migration back to the source/replica plugins", func() {
+			Expect(MigrateSemiSyncPlugins(ctx, db)).To(Succeed())
 
-		setGlobal(ctx, db, `rpl_semi_sync_source_wait_for_replica_count=4`)
-		gv, err = agent.GetMySQLGlobalVariable(ctx)
-		Expect(err).NotTo(HaveOccurred())
-		Expect(gv.RplSemiSyncWaitForReplicaCount).To(Equal(4))
+			gv, err := agent.GetMySQLGlobalVariable(ctx)
+			Expect(err).NotTo(HaveOccurred())
+			Expect(gv.RplSemiSyncWaitForReplicaCount).To(Equal(1), "the new plugin starts with its default settings")
+
+			setGlobal(ctx, db, `rpl_semi_sync_source_wait_for_replica_count=4`)
+			gv, err = agent.GetMySQLGlobalVariable(ctx)
+			Expect(err).NotTo(HaveOccurred())
+			Expect(gv.RplSemiSyncWaitForReplicaCount).To(Equal(4))
+		})
 	})
 })
 
+// semiSyncPluginDefs lists every semi-sync plugin either name set can leave
+// registered, with the variable that must be disabled before UNINSTALL.
+var semiSyncPluginDefs = []struct {
+	name       string
+	enabledVar string
+}{
+	{"rpl_semi_sync_source", "rpl_semi_sync_source_enabled"},
+	{"rpl_semi_sync_replica", "rpl_semi_sync_replica_enabled"},
+	{"rpl_semi_sync_master", "rpl_semi_sync_master_enabled"},
+	{"rpl_semi_sync_slave", "rpl_semi_sync_slave_enabled"},
+}
+
+// resetSemiSyncPlugins rebuilds the semi-sync plugin state from scratch:
+// every registered semi-sync plugin is disabled and uninstalled, and the
+// requested name set is installed with its default settings. Specs build
+// their own precondition with this helper instead of depending on the state
+// a previous spec left behind.
+func resetSemiSyncPlugins(ctx context.Context, db *sqlx.DB, legacy bool) {
+	GinkgoHelper()
+
+	stmts := []string{
+		`SET sql_log_bin=OFF`,
+		`SET GLOBAL super_read_only=OFF`,
+		`SET GLOBAL replication_optimize_for_static_plugin_config=OFF`,
+	}
+	for _, p := range semiSyncPluginDefs {
+		status := pluginStatus(ctx, db, p.name)
+		// A DELETED plugin cannot be uninstalled nor reinstalled until the
+		// mysqld restarts; a spec that leaves one behind must use its own
+		// mysqld instead of relying on this reset.
+		Expect(status).To(BeElementOf("", pluginStatusActive))
+		if status == pluginStatusActive {
+			stmts = append(stmts,
+				"SET GLOBAL "+p.enabledVar+"=OFF",
+				"UNINSTALL PLUGIN "+p.name)
+		}
+	}
+	if legacy {
+		stmts = append(stmts,
+			`INSTALL PLUGIN rpl_semi_sync_master SONAME 'semisync_master.so'`,
+			`INSTALL PLUGIN rpl_semi_sync_slave SONAME 'semisync_slave.so'`)
+	} else {
+		stmts = append(stmts,
+			`INSTALL PLUGIN rpl_semi_sync_source SONAME 'semisync_source.so'`,
+			`INSTALL PLUGIN rpl_semi_sync_replica SONAME 'semisync_replica.so'`)
+	}
+	stmts = append(stmts,
+		`SET GLOBAL replication_optimize_for_static_plugin_config=ON`,
+		`SET GLOBAL super_read_only=ON`,
+		`SET sql_log_bin=ON`,
+	)
+	Expect(execAll(ctx, db, stmts...)).To(Succeed())
+}
+
 // startPluginTestMySQLD starts a mysqld container and returns an admin
 // connection to it. Cleanup is registered with DeferCleanup, so it runs when
-// the calling (Ordered) container finishes.
+// the calling container (or spec, when called from BeforeEach) finishes.
 func startPluginTestMySQLD(host string, port, serverID int) (*sqlx.DB, context.Context) {
 	GinkgoHelper()
 

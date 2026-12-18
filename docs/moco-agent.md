@@ -18,6 +18,7 @@ Flags:
       --max-delay duration                   Acceptable max commit delay considering as ready; the zero value accepts any delay (default 1m0s)
       --max-idle-time duration               The maximum amount of time a connection may be idle (default 30s)
       --metrics-address string               Listening address and port for metrics. (default ":8080")
+      --migrate-semi-sync-plugins            If true, replace the deprecated semi-sync plugins (rpl_semi_sync_master/slave) with rpl_semi_sync_source/replica at startup. Temporary flag for staging the migration; it will run unconditionally in a future release
       --probe-address string                 Listening address and port for mysqld health probes. (default ":9081")
       --read-timeout duration                I/O read timeout (default 30s)
       --socket-path string                   Path of mysqld socket file. (default "/run/mysqld.sock")
