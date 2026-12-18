@@ -33,7 +33,9 @@ jobs:
     name: Small Tests
     strategy:
       matrix:
-        mysql-version: ["8.0.28", "8.0.41", "8.0.42", "8.0.43", "8.4.4", "8.4.6"]
+        # moco-agent supports the MySQL 8.4 series.
+        # Test with the oldest and the latest patch versions supported by MOCO.
+        mysql-version: ["8.4.4", "8.4.13"]
     runs-on: ubuntu-latest
     steps:
     - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1

@@ -279,7 +279,7 @@ func createConf() error {
 }
 
 func validateFlags() error {
-	// refs: https://dev.mysql.com/doc/refman/8.0/en/identifier-case-sensitivity.html
+	// refs: https://dev.mysql.com/doc/refman/8.4/en/identifier-case-sensitivity.html
 	switch config.lowerCaseTableNames {
 	case 0, 1, 2:
 		// noop
@@ -295,7 +295,7 @@ func init() {
 	rootCmd.Flags().StringVar(&config.dataDir, "data-dir", defaultDataDir, "The data directory for MySQL.  Data will be stored in a subdirectory named 'data'")
 	rootCmd.Flags().StringVar(&config.confDir, "conf-dir", defaultConfDir, "The directory where configuration file is created.")
 	// On Unix, the default value of lower_case_table_names is 0.
-	// https://dev.mysql.com/doc/refman/8.0/en/identifier-case-sensitivity.html
+	// https://dev.mysql.com/doc/refman/8.4/en/identifier-case-sensitivity.html
 	rootCmd.Flags().IntVar(&config.lowerCaseTableNames, "lower-case-table-names", 0, "The value to pass to the '--lower-case-table-names' flag.")
 	rootCmd.Flags().BoolVar(&config.mysqldLocalhost, "mysqld-localhost", false, "If true, bind mysqld admin to localhost instead of pod name")
 	rootCmd.Flags().BoolVar(&config.initTimezones, "init-timezones", false, "If true, initialize timezone data into MySQL")
