@@ -5,11 +5,15 @@ This project adheres to [Semantic Versioning](http://semver.org/).
 
 ## [Unreleased]
 
+### Changed
+- Replace the deprecated semi-sync plugins (`rpl_semi_sync_master`/`slave`) with `rpl_semi_sync_source`/`replica` [#117](https://github.com/cybozu-go/moco-agent/pull/117). New instances are initialized with the new plugins. Already-initialized instances are migrated on startup when `--migrate-semi-sync-plugins` is set; the flag is temporary and a future release always migrates. A `moco` release that handles both name sets must be deployed first, and the migration is one-way.
+
 ### ⚠️ Breaking Changes
 
 - Remove support for MySQL 8.0 [#127](https://github.com/cybozu-go/moco-agent/pull/127)
     - moco-agent now uses SQL statements that MySQL 8.0 does not accept, so it no longer works with MySQL 8.0.
     - moco-agent now supports the MySQL 8.4 series only. CI tests a subset of the patch versions supported by MOCO.
+- `server.MySQLGlobalVariablesStatus`: the field `RplSemiSyncMasterWaitForSlaveCount` has been renamed to `RplSemiSyncWaitForReplicaCount`, and the agent reads whichever wait-count variable (new or legacy) exists at runtime [#117](https://github.com/cybozu-go/moco-agent/pull/117). Downstream consumers (e.g. `moco`) must update references.
 
 ## [0.17.0] - 2026-10-26
 

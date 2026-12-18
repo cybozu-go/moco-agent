@@ -11,10 +11,10 @@ import (
 
 // MySQLGlobalVariablesStatus defines the observed global variable state of a MySQL instance
 type MySQLGlobalVariablesStatus struct {
-	ReadOnly                           bool           `db:"@@read_only"`
-	SuperReadOnly                      bool           `db:"@@super_read_only"`
-	RplSemiSyncMasterWaitForSlaveCount int            `db:"@@rpl_semi_sync_master_wait_for_slave_count"`
-	CloneValidDonorList                sql.NullString `db:"@@clone_valid_donor_list"`
+	ReadOnly                       bool           `db:"@@read_only"`
+	SuperReadOnly                  bool           `db:"@@super_read_only"`
+	RplSemiSyncWaitForReplicaCount int            `db:"wait_for_replica_count"`
+	CloneValidDonorList            sql.NullString `db:"@@clone_valid_donor_list"`
 }
 
 // MySQLCloneStateStatus defines the observed clone state of a MySQL instance
@@ -100,10 +100,25 @@ type MySQLReplicaStatus struct {
 }
 
 func (a *Agent) GetMySQLGlobalVariable(ctx context.Context) (*MySQLGlobalVariablesStatus, error) {
+	// One statement, so that choosing between the new and legacy variable
+	// cannot race with a plugin replacement. -1 means neither exists (the
+	// real value is always >= 1).
+	const newVar = "rpl_semi_sync_source_wait_for_replica_count"
+	const oldVar = "rpl_semi_sync_master_wait_for_slave_count"
+
 	status := &MySQLGlobalVariablesStatus{}
-	err := a.db.GetContext(ctx, status, `SELECT @@read_only, @@super_read_only, @@rpl_semi_sync_master_wait_for_slave_count, @@clone_valid_donor_list`)
+	err := a.db.GetContext(ctx, status,
+		`SELECT @@read_only, @@super_read_only, @@clone_valid_donor_list,
+		 COALESCE((SELECT CAST(VARIABLE_VALUE AS SIGNED)
+		             FROM performance_schema.global_variables
+		            WHERE VARIABLE_NAME IN (?, ?)
+		            ORDER BY FIELD(VARIABLE_NAME, ?, ?) LIMIT 1), -1) AS wait_for_replica_count`,
+		newVar, oldVar, newVar, oldVar)
 	if err != nil {
 		return nil, fmt.Errorf("failed to get global variable: %w", err)
+	}
+	if status.RplSemiSyncWaitForReplicaCount < 0 {
+		return nil, fmt.Errorf("no semi-sync variable found: neither %s nor %s exists", newVar, oldVar)
 	}
 	return status, nil
 }

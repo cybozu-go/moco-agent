@@ -57,6 +57,7 @@ var config struct {
 	grpcCertDir             string
 	transactionQueueingWait time.Duration
 	mysqldLocalHost         bool
+	migrateSemiSyncPlugins  bool
 }
 
 type mysqlLogger struct{}
@@ -262,9 +263,12 @@ func init() {
 	fs.StringVar(&config.grpcCertDir, "grpc-cert-dir", "/grpc-cert", "gRPC certificate directory")
 	fs.DurationVar(&config.transactionQueueingWait, "transaction-queueing-wait", time.Minute, "The maximum amount of time for waiting transaction queueing on replica")
 	fs.BoolVar(&config.mysqldLocalHost, "mysqld-localhost", false, "If true, access mysqld on localhost instead of pod name")
+	fs.BoolVar(&config.migrateSemiSyncPlugins, "migrate-semi-sync-plugins", false, "If true, replace the deprecated semi-sync plugins (rpl_semi_sync_master/slave) with rpl_semi_sync_source/replica at startup. Temporary flag for staging the migration; it will run unconditionally in a future release")
 }
 
 func initializeMySQLForMOCO(ctx context.Context, socketPath string, logger logr.Logger) error {
+	ctx = logr.NewContext(ctx, logger)
+
 	var db *sqlx.DB
 	st := time.Now()
 	for {
@@ -279,6 +283,20 @@ func initializeMySQLForMOCO(ctx context.Context, socketPath string, logger logr.
 		if server.UserNotExists(err) {
 			// There is no passwordless 'root'@'localhost' account.
 			// It means the initialization has been completed.
+			// A migration failure is logged, not fatal: crash-looping the agent
+			// would hurt a healthy mysqld more than running unmigrated does.
+			// Half-migrated is the exception: the instance has no semi-sync
+			// plugin and stays unready, and only a restart retries the
+			// migration, so fail the startup.
+			logger.Info("MySQL initialization already completed")
+			if config.migrateSemiSyncPlugins {
+				if err := migrateSemiSyncPlugins(ctx, socketPath); err != nil {
+					if errors.Is(err, server.ErrSemiSyncMigrationIncomplete) {
+						return err
+					}
+					logger.Error(err, "semi-sync plugin migration failed on already-initialized instance; continuing without migration")
+				}
+			}
 			return nil
 		}
 
@@ -320,4 +338,15 @@ func InterceptorLogger(l logr.Logger) logging.Logger {
 			panic(fmt.Sprintf("unknown level %v", lvl))
 		}
 	})
+}
+
+func migrateSemiSyncPlugins(ctx context.Context, socketPath string) error {
+	db, err := server.GetMySQLConnLocalSocket(
+		mocoagent.AdminUser, os.Getenv(mocoagent.AdminPasswordEnvKey), socketPath)
+	if err != nil {
+		return fmt.Errorf("failed to connect as admin for plugin migration: %w", err)
+	}
+	defer func() { _ = db.Close() }()
+
+	return server.MigrateSemiSyncPlugins(ctx, db)
 }
