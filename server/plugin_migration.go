@@ -6,7 +6,6 @@ import (
 	"fmt"
 
 	"github.com/go-logr/logr"
-	"github.com/jmoiron/sqlx"
 )
 
 // MySQL 8.0.26 renamed the semi-sync plugins (rpl_semi_sync_master/slave ->
@@ -16,15 +15,14 @@ import (
 // cmd/moco-agent and the MigrateSemiSyncPlugins call in InitExternal — once
 // no managed cluster uses them.
 
-// legacySemiSyncPlugins maps a semi-sync plugin to the deprecated counterpart
-// that must be uninstalled before it is installed.
+// legacySemiSyncPlugins maps each semi-sync plugin to its legacy counterpart.
 var legacySemiSyncPlugins = map[string]string{
 	"rpl_semi_sync_source":  "rpl_semi_sync_master",
 	"rpl_semi_sync_replica": "rpl_semi_sync_slave",
 }
 
-// errSemiSyncInUse is returned by uninstallLegacySemiSyncPlugin instead of
-// uninstalling an enabled plugin, which would drop the durability guarantee
+// errSemiSyncInUse is returned by shouldUninstallLegacy instead of letting
+// an enabled plugin be uninstalled, which would drop the durability guarantee
 // until the next reconcile. MigrateSemiSyncPlugins turns it into a deferral.
 var errSemiSyncInUse = errors.New("legacy semi-sync plugin is in use (enabled)")
 
@@ -34,75 +32,27 @@ var errSemiSyncInUse = errors.New("legacy semi-sync plugin is in use (enabled)")
 // should fail hard to get restarted and retry.
 var ErrSemiSyncMigrationIncomplete = errors.New("semi-sync plugin migration incomplete")
 
-const msgMigrationDeferred = "skipping semi-sync plugin migration because semi-sync is enabled; it will be retried at the next agent startup while semi-sync is disabled"
+const msgMigrationDeferred = "deferring the migration of the remaining legacy semi-sync plugins because semi-sync is enabled; it will be retried at the next agent startup while semi-sync is disabled"
 
-// MigrateSemiSyncPlugins replaces legacy semi-sync plugins (master/slave)
-// with the new ones (source/replica) on already-initialized instances.
-func MigrateSemiSyncPlugins(ctx context.Context, db *sqlx.DB) error {
-	logger := logr.FromContextOrDiscard(ctx)
-
-	needsMigration, err := needsSemiSyncMigration(ctx, db)
-	if err != nil {
-		return err
-	}
-	if !needsMigration {
-		return nil
-	}
-
-	enabled, err := legacySemiSyncEnabled(ctx, db)
-	if err != nil {
-		return err
-	}
-	if enabled {
-		logger.Info(msgMigrationDeferred)
-		return nil
-	}
-
-	conn, err := db.Connx(ctx)
-	if err != nil {
-		return fmt.Errorf("failed to acquire dedicated connection for plugin migration: %w", err)
-	}
-	defer func() { _ = conn.Close() }()
-
-	// Plugin statements are not binlogged; sql_log_bin=OFF is a guard in case
-	// this path ever gains a binlogged statement.
-	err = withSessionBinlogDisabled(ctx, conn, func() error {
-		return withSuperReadOnlyDisabled(ctx, db, func() error {
-			return replaceLegacySemiSyncPlugins(ctx, conn)
-		})
-	})
-	if errors.Is(err, errSemiSyncInUse) {
-		logger.Info(msgMigrationDeferred)
-		return nil
-	}
-	return err
-}
-
-// needsSemiSyncMigration reports whether a legacy semi-sync plugin is still
-// registered, or its replacement is missing (a migration interrupted after
-// UNINSTALL).
-func needsSemiSyncMigration(ctx context.Context, db sqlExecer) (bool, error) {
+// MigrateSemiSyncPlugins replaces the legacy semi-sync plugins (master/slave)
+// with the new ones (source/replica), pair by pair so that at most one plugin
+// is missing at any point. With no legacy plugin left and the new plugins
+// ACTIVE it changes nothing.
+func MigrateSemiSyncPlugins(ctx context.Context, db sqlExecer) error {
 	for _, p := range Plugins {
-		legacy, ok := legacySemiSyncPlugins[p.name]
+		legacyName, ok := legacySemiSyncPlugins[p.name]
 		if !ok {
 			continue
 		}
-		legacyStatus, err := getPluginStatus(ctx, db, legacy)
-		if err != nil {
-			return false, err
-		}
-		if legacyStatus != "" {
-			return true, nil
-		}
-		status, err := getPluginStatus(ctx, db, p.name)
-		if err != nil {
-			return false, err
-		}
-		if status != pluginStatusActive {
-			return true, nil
+		if err := replaceLegacySemiSyncPlugin(ctx, db, p, legacyName); err != nil {
+			if errors.Is(err, errSemiSyncInUse) {
+				logr.FromContextOrDiscard(ctx).Info(msgMigrationDeferred)
+				return nil
+			}
+			return err
 		}
 	}
-	return false, nil
+	return nil
 }
 
 func legacySemiSyncEnabled(ctx context.Context, db sqlExecer) (bool, error) {
@@ -115,65 +65,70 @@ func legacySemiSyncEnabled(ctx context.Context, db sqlExecer) (bool, error) {
 	return count > 0, nil
 }
 
-// replaceLegacySemiSyncPlugins replaces each legacy semi-sync plugin with its
-// new counterpart, pair by pair so that at most one plugin is missing at any
-// point.
-func replaceLegacySemiSyncPlugins(ctx context.Context, db sqlExecer) error {
-	// Fail fast before touching anything: a registered but non-ACTIVE
-	// replacement cannot be installed, and uninstalling its legacy counterpart
-	// first would leave the instance with no semi-sync plugin.
-	for _, p := range Plugins {
-		if _, ok := legacySemiSyncPlugins[p.name]; !ok {
-			continue
-		}
-		status, err := getPluginStatus(ctx, db, p.name)
-		if err != nil {
-			return err
-		}
-		if status != "" && status != pluginStatusActive {
-			return fmt.Errorf("plugin %s is registered but not active (status=%s); manual intervention required", p.name, status)
-		}
-	}
-
-	for _, p := range Plugins {
-		legacy, ok := legacySemiSyncPlugins[p.name]
-		if !ok {
-			continue
-		}
-		if err := uninstallLegacySemiSyncPlugin(ctx, db, legacy); err != nil {
-			return err
-		}
-		if err := ensurePlugin(ctx, db, p); err != nil {
-			// The legacy counterpart is already gone at this point, so the
-			// instance is left with no semi-sync plugin until a retry.
-			return fmt.Errorf("%w: %w", ErrSemiSyncMigrationIncomplete, err)
-		}
-	}
-	return nil
-}
-
-// uninstallLegacySemiSyncPlugin uninstalls the plugin if it is registered,
-// returning errSemiSyncInUse while semi-sync is enabled.
-func uninstallLegacySemiSyncPlugin(ctx context.Context, db sqlExecer, name string) error {
-	status, err := getPluginStatus(ctx, db, name)
+// replaceLegacySemiSyncPlugin uninstalls legacyName and installs newPlugin.
+// The checks run before any global variable is touched, so a check-phase
+// deferral and an already-migrated pair change nothing.
+func replaceLegacySemiSyncPlugin(ctx context.Context, db sqlExecer, newPlugin Plugin, legacyName string) error {
+	uninstallNeeded, err := shouldUninstallLegacy(ctx, db, legacyName)
 	if err != nil {
 		return err
 	}
-	if status == "" {
+	newStatus, err := getPluginStatus(ctx, db, newPlugin.name)
+	if err != nil {
+		return err
+	}
+	if newStatus != "" && newStatus != pluginStatusActive {
+		return fmt.Errorf("plugin %s is registered but not active (status=%s); manual intervention required", newPlugin.name, newStatus)
+	}
+	if !uninstallNeeded && newStatus == pluginStatusActive {
 		return nil
 	}
 
+	return withSuperReadOnlyDisabled(ctx, db, func() error {
+		if uninstallNeeded {
+			if err := uninstallLegacySemiSyncPlugin(ctx, db, legacyName); err != nil {
+				return err
+			}
+		}
+		if err := ensurePlugin(ctx, db, newPlugin); err != nil {
+			// The legacy counterpart is already gone at this point, so the
+			// pair is left with no semi-sync plugin until a retry.
+			return fmt.Errorf("%w: %w", ErrSemiSyncMigrationIncomplete, err)
+		}
+		return nil
+	})
+}
+
+// shouldUninstallLegacy reports whether the legacy plugin is registered,
+// returning errSemiSyncInUse instead while semi-sync is enabled. An absent
+// plugin skips the enabled check, so its replacement can still be installed.
+func shouldUninstallLegacy(ctx context.Context, db sqlExecer, name string) (bool, error) {
+	status, err := getPluginStatus(ctx, db, name)
+	if err != nil || status == "" {
+		return false, err
+	}
+	enabled, err := legacySemiSyncEnabled(ctx, db)
+	if err != nil {
+		return false, err
+	}
+	if enabled {
+		return false, errSemiSyncInUse
+	}
+	return true, nil
+}
+
+// uninstallLegacySemiSyncPlugin uninstalls the plugin, returning
+// errSemiSyncInUse while semi-sync is enabled.
+func uninstallLegacySemiSyncPlugin(ctx context.Context, db sqlExecer, name string) error {
 	return withReplicationOptimizeDisabled(ctx, db, func() error {
-		// moco-controller may have enabled semi-sync since the caller's check,
-		// so re-check right before UNINSTALL.
-		enabled, err := legacySemiSyncEnabled(ctx, db)
-		if err != nil {
+		// Re-check right before UNINSTALL: disabling the optimization unloads
+		// a plugin left DELETED by an earlier out-of-band UNINSTALL, and
+		// moco-controller may have enabled semi-sync since the caller's check.
+		proceed, err := shouldUninstallLegacy(ctx, db, name)
+		if err != nil || !proceed {
 			return err
 		}
-		if enabled {
-			return errSemiSyncInUse
-		}
-		logr.FromContextOrDiscard(ctx).Info("uninstalling legacy semi-sync plugin", "name", name, "status", status)
+		logr.FromContextOrDiscard(ctx).Info("uninstalling legacy semi-sync plugin", "name", name)
 		if _, err := db.ExecContext(ctx, fmt.Sprintf("UNINSTALL PLUGIN %s", name)); err != nil {
 			return fmt.Errorf("failed to uninstall legacy plugin %s: %w", name, err)
 		}
@@ -216,7 +171,7 @@ func withReplicationOptimizeDisabled(ctx context.Context, db sqlExecer, fn func(
 
 // withSuperReadOnlyDisabled runs fn with super_read_only turned OFF so that fn
 // can execute administrative statements on a read-only instance.
-func withSuperReadOnlyDisabled(ctx context.Context, db *sqlx.DB, fn func() error) error {
+func withSuperReadOnlyDisabled(ctx context.Context, db sqlExecer, fn func() error) error {
 	var superReadOnly bool
 	if err := db.GetContext(ctx, &superReadOnly, "SELECT @@global.super_read_only"); err != nil {
 		return fmt.Errorf("failed to get super_read_only: %w", err)
