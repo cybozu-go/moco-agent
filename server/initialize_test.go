@@ -2,6 +2,7 @@ package server
 
 import (
 	"context"
+	"errors"
 	"path/filepath"
 
 	mocoagent "github.com/cybozu-go/moco-agent"
@@ -9,6 +10,38 @@ import (
 	. "github.com/onsi/ginkgo/v2"
 	. "github.com/onsi/gomega"
 )
+
+var _ = Describe("ensureMOCOPlugins", func() {
+	It("should not wrap an install failure in the migration sentinel", func() {
+		f := &fakeSQLExecer{
+			pluginStatus: map[string]string{
+				"rpl_semi_sync_source":  pluginStatusActive,
+				"rpl_semi_sync_replica": pluginStatusActive,
+			},
+			installErr: errors.New("injected install failure"),
+		}
+
+		err := ensureMOCOPlugins(context.Background(), f)
+		Expect(err).To(HaveOccurred())
+		Expect(err).NotTo(MatchError(ErrSemiSyncMigrationIncomplete))
+	})
+
+	It("should report a registered but not ACTIVE plugin without running INSTALL", func() {
+		f := &fakeSQLExecer{
+			pluginStatus: map[string]string{
+				"rpl_semi_sync_source":  pluginStatusActive,
+				"rpl_semi_sync_replica": pluginStatusActive,
+				"clone":                 "DELETED",
+			},
+		}
+
+		err := ensureMOCOPlugins(context.Background(), f)
+		Expect(err).To(MatchError(ContainSubstring("manual intervention required")))
+
+		By("verifying INSTALL was not run on the registered plugin")
+		Expect(f.pluginStatus).To(HaveKeyWithValue("clone", "DELETED"))
+	})
+})
 
 var _ = Describe("initialize", func() {
 	It("should create users", func() {
