@@ -102,7 +102,7 @@ func (a *Agent) Clone(ctx context.Context, req *proto.CloneRequest) error {
 	}
 	defer func() { _ = initDB.Close() }()
 
-	if err := InitExternal(context.Background(), initDB); err != nil {
+	if err := InitExternal(logr.NewContext(context.Background(), logger), initDB); err != nil {
 		logger.Error(err, "failed to initialize after clone")
 		return err
 	}

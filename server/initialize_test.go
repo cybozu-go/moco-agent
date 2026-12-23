@@ -1,12 +1,47 @@
 package server
 
 import (
+	"context"
+	"errors"
 	"path/filepath"
 
 	mocoagent "github.com/cybozu-go/moco-agent"
+	"github.com/jmoiron/sqlx"
 	. "github.com/onsi/ginkgo/v2"
 	. "github.com/onsi/gomega"
 )
+
+var _ = Describe("ensureMOCOPlugins", func() {
+	It("should not wrap an install failure in the migration sentinel", func() {
+		f := &fakeSQLExecer{
+			pluginStatus: map[string]string{
+				"rpl_semi_sync_source":  pluginStatusActive,
+				"rpl_semi_sync_replica": pluginStatusActive,
+			},
+			installErr: errors.New("injected install failure"),
+		}
+
+		err := ensureMOCOPlugins(context.Background(), f)
+		Expect(err).To(HaveOccurred())
+		Expect(err).NotTo(MatchError(ErrSemiSyncMigrationIncomplete))
+	})
+
+	It("should report a registered but not ACTIVE plugin without running INSTALL", func() {
+		f := &fakeSQLExecer{
+			pluginStatus: map[string]string{
+				"rpl_semi_sync_source":  pluginStatusActive,
+				"rpl_semi_sync_replica": pluginStatusActive,
+				"clone":                 "DELETED",
+			},
+		}
+
+		err := ensureMOCOPlugins(context.Background(), f)
+		Expect(err).To(MatchError(ContainSubstring("manual intervention required")))
+
+		By("verifying INSTALL was not run on the registered plugin")
+		Expect(f.pluginStatus).To(HaveKeyWithValue("clone", "DELETED"))
+	})
+})
 
 var _ = Describe("initialize", func() {
 	It("should create users", func() {
@@ -69,5 +104,32 @@ var _ = Describe("initialize", func() {
 		By("connecting with dropped root user")
 		_, err = GetMySQLConnLocalSocket("root", "", sockFile)
 		Expect(err).To(HaveOccurred())
+	})
+})
+
+var _ = Describe("InitExternal", func() {
+	Context("on an instance carrying the legacy semi-sync plugins", func() {
+		var db *sqlx.DB
+		var ctx context.Context
+
+		BeforeEach(func() {
+			db, ctx = startPluginTestMySQLD(replicaHost, replicaPort, replicaServerID)
+
+			By("downgrading to the legacy plugins to simulate a clone from a legacy donor")
+			resetSemiSyncPlugins(ctx, db, true)
+		})
+
+		It("should replace the legacy plugins and complete the initialization", func() {
+			Expect(InitExternal(ctx, db)).To(Succeed())
+
+			By("verifying the new plugins are ACTIVE and the legacy ones are gone")
+			Expect(pluginStatus(ctx, db, "rpl_semi_sync_source")).To(Equal(pluginStatusActive))
+			Expect(pluginStatus(ctx, db, "rpl_semi_sync_replica")).To(Equal(pluginStatusActive))
+			Expect(pluginStatus(ctx, db, "rpl_semi_sync_master")).To(BeEmpty())
+			Expect(pluginStatus(ctx, db, "rpl_semi_sync_slave")).To(BeEmpty())
+
+			By("verifying super_read_only was turned back ON by the initialization")
+			Expect(globalBool(ctx, db, "super_read_only")).To(BeTrue())
+		})
 	})
 })
