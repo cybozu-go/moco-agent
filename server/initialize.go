@@ -387,7 +387,7 @@ func Init(ctx context.Context, db *sqlx.DB, socket string) error {
 func InitExternal(ctx context.Context, db *sqlx.DB) error {
 	// A donor cloned from outside MOCO may carry the legacy semi-sync plugins
 	// in mysql.plugin; replace them first — mysqld refuses to install the new
-	// plugins while the legacy ones are loaded.
+	// plugins while the legacy ones are registered.
 	if err := MigrateSemiSyncPlugins(ctx, db); err != nil {
 		return err
 	}

@@ -31,7 +31,8 @@ const msgMigrationDeferred = "deferring the migration of the legacy semi-sync pl
 // MigrateSemiSyncPlugins replaces the legacy semi-sync plugins (master/slave)
 // with the new ones (source/replica), pair by pair so that at most one plugin
 // is missing at any point. With no legacy plugin left and the new plugins
-// ACTIVE it changes nothing.
+// ACTIVE it changes nothing. Nothing on this path is written to the binary
+// log, so sql_log_bin need not be disabled.
 func MigrateSemiSyncPlugins(ctx context.Context, db sqlExecer) error {
 	for _, p := range Plugins {
 		legacyName, ok := legacySemiSyncPlugins[p.name]
@@ -64,8 +65,8 @@ func replaceLegacySemiSyncPlugin(ctx context.Context, db sqlExecer, newPlugin Pl
 	}
 	switch {
 	case newPluginStatus == pluginStatusActive:
-		// Already migrated: mysqld refuses to install a semi-sync plugin
-		// while its legacy counterpart is loaded, so legacyName cannot exist.
+		// Already migrated. At most a harmless DELETED leftover of an
+		// out-of-band UNINSTALL may linger until the next mysqld restart.
 		return nil
 	case newPluginStatus != "":
 		return fmt.Errorf("plugin %s is registered but not active (status=%s); manual intervention required", newPlugin.name, newPluginStatus)
@@ -142,8 +143,8 @@ func uninstallLegacySemiSyncPlugin(ctx context.Context, db sqlExecer, name strin
 
 // withReplicationOptimizeDisabled runs fn with
 // replication_optimize_for_static_plugin_config turned OFF. Left ON (moco sets
-// it), UNINSTALL leaves the plugin DELETED but loaded, and mysqld refuses to
-// install the replacement until a restart unloads it.
+// it), UNINSTALL leaves the plugin DELETED but loaded; OFF makes it unload
+// immediately.
 func withReplicationOptimizeDisabled(ctx context.Context, db sqlExecer, fn func() error) error {
 	var optimize bool
 	if err := db.GetContext(ctx, &optimize, "SELECT @@global.replication_optimize_for_static_plugin_config"); err != nil {

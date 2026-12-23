@@ -369,6 +369,15 @@ var _ = Describe("MigrateSemiSyncPlugins", func() {
 		})
 
 		It("should replace the legacy plugins with the new ones", func() {
+			binlogPosition := func() string {
+				var file, doDB, ignoreDB, gtidSet string
+				var pos int64
+				row := db.QueryRowxContext(ctx, "SHOW BINARY LOG STATUS")
+				Expect(row.Scan(&file, &pos, &doDB, &ignoreDB, &gtidSet)).To(Succeed())
+				return fmt.Sprintf("%s:%d gtid=%s", file, pos, gtidSet)
+			}
+			binlogBefore := binlogPosition()
+
 			Expect(MigrateSemiSyncPlugins(ctx, db)).To(Succeed())
 
 			By("verifying the new plugins are ACTIVE")
@@ -387,6 +396,9 @@ var _ = Describe("MigrateSemiSyncPlugins", func() {
 
 			By("verifying a second run is a no-op")
 			Expect(MigrateSemiSyncPlugins(ctx, db)).To(Succeed())
+
+			By("verifying nothing was written to the binary log")
+			Expect(binlogPosition()).To(Equal(binlogBefore))
 		})
 	})
 })
